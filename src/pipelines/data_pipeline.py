@@ -27,20 +27,12 @@ class PreprocessingPipeline:
 
         # Establecer datetime como índice para el procesamiento
         df.set_index('datetime', inplace=True)
-        
-        ## load data information#######
-        print(df.columns)
-        print(df.info())
 
         # Limpiar los datos y obtener el resultado
         result = self.cleaner.clean_data(df)
 
         # Acceder al DataFrame limpio
         df_clean = result.df
-        
-        ## clean data information#######
-        print(df_clean.columns)
-        print(df_clean.info())
         
         # Crear carpeta para guardar imágenes
         images_folder = Path('images') / f"{pollutant}_{station}"
@@ -60,13 +52,10 @@ class PreprocessingPipeline:
         #Acceder al DataFrame imputado
         df_imputed = imputation_result.df
 
-        ## imputed data information#######
-        print(df_imputed.columns)
-        print(df_imputed.info())
 
         # Graficar imputación
         imp_save_path = images_folder / f"imputation_{station}_{pollutant}.html"
-        fig = self.imputer.plot_imputation(df_clean, df_imputed, pollutant=pollutant, station=station, save_path=str(imp_save_path))
+        self.imputer.plot_imputation(df_clean, df_imputed, pollutant=pollutant, station=station, save_path=str(imp_save_path))
 
         # Crear carpeta para el contaminante y estación
         folder_path = STAGE_DIR / f"{pollutant}/"

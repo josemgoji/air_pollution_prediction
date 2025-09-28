@@ -29,7 +29,7 @@ class DataManager:
         df = df[[self.date_col, target_col]].copy()
 
         # Parseo de fecha y target numérico
-        df[self.date_col] = pd.to_datetime(df[self.date_col], errors="coerce", infer_datetime_format=True)
+        df[self.date_col] = pd.to_datetime(df[self.date_col], errors="coerce")
         df[target_col] = pd.to_numeric(df[target_col], errors="coerce")
 
         # Limpieza y estandarización de nombres

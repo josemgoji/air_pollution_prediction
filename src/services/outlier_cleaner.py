@@ -96,7 +96,7 @@ class DataCleaning:
         """
         # Copia del DataFrame original completo para detección de outliers univariables
         df_uni = df.copy()
-        df_uni_clean = df_uni.dropna(subset=['target'])
+        df_uni_clean = df_uni.dropna(subset=['target']).copy()
 
         # Detectar outliers univariables en el DataFrame original completo
         iso_forest = IsolationForest(contamination=self.contamination, random_state=self.random_state)
