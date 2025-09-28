@@ -20,7 +20,7 @@ class ImputationService:
     """
     Imputación de series temporales:
     - Interpolación para gaps pequeños (<= small_gap_threshold)
-    - Selección de fragmento con menos gaps pequeños (<= select_gap_threshold) para ajustar ARIMA
+    - Selección del fragmento más largo para ajustar ARIMA
     - Imputación del resto con parámetros ARIMA fijados
     - Gaps > chunk_size se imputan por trozos de tamaño chunk_size, recalculando con la serie extendida
     """
@@ -28,14 +28,17 @@ class ImputationService:
     def __init__(
         self,
         small_gap_threshold: int = 9,
-        select_gap_threshold: int = 20,
-        chunk_size: int = 50,
-        min_obs_for_arima: int = 50  # mínimo de observaciones no nulas para ajustar ARIMA
+        select_gap_threshold: int = 72,
+        chunk_size: int = 73,
+        min_obs_for_arima: int = 50,  # mínimo de observaciones no nulas para ajustar ARIMA
+        use_fragment_min: bool = True  # si True, usa mínimo del fragmento; si False, usa 0 como límite
     ):
         self.small_gap_threshold = small_gap_threshold
         self.select_gap_threshold = select_gap_threshold
         self.chunk_size = chunk_size
         self.min_obs_for_arima = min_obs_for_arima
+        self.use_fragment_min = use_fragment_min
+        
 
     # ----------------------------
     # Utilidades de detección de gaps y fragmentos
@@ -112,24 +115,22 @@ class ImputationService:
                 clean.append((s, e))
         return clean
 
-    def _count_small_gaps(self, series: pd.Series, threshold: int) -> int:
-        """Cuenta cantidad de gaps con longitud <= threshold en la serie dada."""
-        is_nan = series.isna()
-        gaps = self._find_gaps_mask(is_nan)
-        return sum((e - s) <= threshold for s, e in gaps)
 
     def _select_best_fragment(self, df: pd.DataFrame, col: str) -> tuple[pd.Series, tuple[int, int]]:
         """
-        Selecciona el fragmento más largo (separados por gaps > select_gap_threshold).
+        Selecciona el fragmento más largo disponible.
         Devuelve (serie_fragmento, (start_idx, end_idx_no_inclusivo)).
         """
         fragments = self._split_fragments_by_large_gaps(df, col)
+        
         if not fragments:
             # Sin cortes -> toda la serie
             return df[col], (0, len(df))
 
-        # Ordenar por longitud descendente y tomar el primero
-        s, e = max(fragments, key=lambda t: (t[1] - t[0]))
+        # Seleccionar el fragmento más largo
+        best_fragment = max(fragments, key=lambda x: x[1] - x[0])
+        s, e = best_fragment
+        
         return df[col].iloc[s:e], (s, e)
 
 
@@ -155,7 +156,7 @@ class ImputationService:
     # ----------------------------
     @staticmethod
     def _simula_arima_serie_param(serie: np.ndarray, n_simular: int, p: int, d: int, q: int,
-                                  ar_coefs: list[float], ma_coefs: list[float]) -> list[float]:
+                                  ar_coefs: list[float], ma_coefs: list[float], min_value: float = 0.0) -> list[float]:
         """Simula n pasos adelante usando parámetros ARIMA fijos sobre la serie observada."""
         serie_proc = pd.Series(serie, copy=True)
         for _ in range(d):
@@ -206,8 +207,8 @@ class ImputationService:
             for i in range(d):
                 nuevos = list(np.cumsum(np.concatenate(([ultimos_original[i]], nuevos))))[:-1]
 
-        # recorte a valores no negativos (si aplica para SO2)
-        nuevos = [max(0.0, x) for x in nuevos]
+        # recorte a valores - nunca permitir valores negativos
+        nuevos = [max(min_value, x) for x in nuevos]
         return nuevos
 
     # ----------------------------
@@ -231,12 +232,19 @@ class ImputationService:
         p, d, q = modelo.order
         ar = list(modelo.arparams()) if p > 0 else []
         ma = list(modelo.maparams()) if q > 0 else []
+        
+        # Calcular el valor mínimo del fragmento para usar como límite inferior
+        fragment_min_value = float(frag_series_interp.min())
 
         return {
             "p": p, "d": d, "q": q,
             "ar_coefs": ar,
             "ma_coefs": ma,
-            "fragment_index": (s, e)
+            "fragment_index": (s, e),
+            "fragment_start_date": df.index[s],
+            "fragment_end_date": df.index[e - 1],
+            "fragment_length": e - s,
+            "fragment_min_value": fragment_min_value
         }
 
     # ----------------------------
@@ -254,6 +262,7 @@ class ImputationService:
         q = params["q"]
         ar = params["ar_coefs"]
         ma = params["ma_coefs"]
+        fragment_min_value = params["fragment_min_value"]
 
         df_imp = df.copy()
         logs = []
@@ -298,7 +307,9 @@ class ImputationService:
                     restante = 0
                     break
 
-                nuevos = self._simula_arima_serie_param(serie_obs, paso, p, d, q, ar, ma)
+                # Determinar el límite inferior según configuración
+                limite_inferior = fragment_min_value if self.use_fragment_min else 0.0
+                nuevos = self._simula_arima_serie_param(serie_obs, paso, p, d, q, ar, ma, limite_inferior)
                 df_imp.iloc[pos:pos+paso, df_imp.columns.get_loc(col)] = nuevos
 
                 logs.append({
@@ -307,6 +318,8 @@ class ImputationService:
                     "gap_len": paso,
                     "metodo": f"ARIMA_fixed_params_{modo}",
                     "p": p, "d": d, "q": q,
+                    "valor_minimo_fragmento": fragment_min_value,
+                    "limite_inferior_aplicado": limite_inferior
                 })
 
                 pos += paso
@@ -328,7 +341,7 @@ class ImputationService:
         Flujo completo:
         1) (Opcional) Filtrado por fechas
         2) Interpolación de gaps pequeños (<= small_gap_threshold)
-        3) Selección de mejor fragmento y ajuste ARIMA
+        3) Selección del fragmento más largo y ajuste ARIMA
         4) Imputación del resto con parámetros fijos (trozos de chunk_size si gap > chunk_size)
         """
         if start_date or end_date:
@@ -348,7 +361,26 @@ class ImputationService:
         # Paso 3: imputar el resto con parámetros fijos (troceo para gaps grandes)
         df_final, logs = self._impute_with_fixed_arima(df_small, col, params)
 
-        return ImputationResult(df_final, logs, arima_params=params)
+        # Agregar información de fragmentos al inicio de los logs
+        fragment_summary = {
+            "gap_inicio": "FRAGMENT_SUMMARY",
+            "gap_fin": "FRAGMENT_SUMMARY", 
+            "gap_len": 1,
+            "metodo": "Fragmento seleccionado por longitud",
+            "p": params["p"],
+            "d": params["d"], 
+            "q": params["q"],
+            "fragmento_seleccionado": f"{params['fragment_start_date']} a {params['fragment_end_date']}",
+            "fragmento_longitud": params["fragment_length"],
+            "valor_minimo_fragmento": params["fragment_min_value"],
+            "use_fragment_min": self.use_fragment_min,
+            "limite_inferior_imputacion": params["fragment_min_value"] if self.use_fragment_min else 0.0
+        }
+        
+        # Insertar el resumen al inicio de los logs
+        logs_with_summary = pd.concat([pd.DataFrame([fragment_summary]), logs], ignore_index=True)
+
+        return ImputationResult(df_final, logs_with_summary, arima_params=params)
 
     # ----------------------------
     # Plot helper
