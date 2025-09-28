@@ -134,5 +134,8 @@ class DataCleaning:
         # Crear el DataFrame limpio eliminando outliers
         mask = (df_final['IF_outlier'] == 0) & (df_final['Curtosis_outlier'] == 0)
         df_clean = df_final.loc[mask].copy()
+        
+        # Filtrar desde la primera fecha donde hay valores de target
+        df_clean = filter_from_first_valid_date(df_clean, ['target'])
 
         return self.OutlierResult(df_clean=df_clean, df_with_outliers=df_final, outlier_labels_uni=outlier_labels_uni, outlier_labels_multi=outlier_labels_multi)
