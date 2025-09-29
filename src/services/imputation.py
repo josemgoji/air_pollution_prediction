@@ -20,24 +20,34 @@ class ImputationService:
     """
     Imputación de series temporales:
     - Interpolación para gaps pequeños (<= small_gap_threshold)
-    - Selección del fragmento más largo para ajustar ARIMA
+    - Selección del mejor fragmento para ajustar ARIMA (estrategia configurable)
     - Imputación del resto con parámetros ARIMA fijados
     - Gaps > chunk_size se imputan por trozos de tamaño chunk_size, recalculando con la serie extendida
+    
+    Estrategias de selección de fragmentos:
+    - "length": Selecciona el fragmento más largo (comportamiento original)
+    - "hybrid": Selecciona basado en múltiples criterios:
+      * Length (40%): Longitud del fragmento normalizada
+      * Completeness (25%): Porcentaje de datos no nulos
+      * Density (20%): Densidad de datos con penalización por fragmentación
+      * SARIMA fit (15%): Calidad del ajuste ARIMA evaluada con validación cruzada
     """
 
     def __init__(
         self,
-        small_gap_threshold: int = 9,
-        select_gap_threshold: int = 72,
-        chunk_size: int = 73,
+        small_gap_threshold: int = 9,  #9
+        select_gap_threshold: int = 48, #72
+        chunk_size: int = 100, #73
         min_obs_for_arima: int = 50,  # mínimo de observaciones no nulas para ajustar ARIMA
-        use_fragment_min: bool = True  # si True, usa mínimo del fragmento; si False, usa 0 como límite
+        use_fragment_min: bool = False,  # si True, usa mínimo del fragmento; si False, usa 0 como límite
+        fragment_selection_strategy: str = "length"  # "length" o "hybrid" (length + completeness + density + sarima_fit)
     ):
         self.small_gap_threshold = small_gap_threshold
         self.select_gap_threshold = select_gap_threshold
         self.chunk_size = chunk_size
         self.min_obs_for_arima = min_obs_for_arima
         self.use_fragment_min = use_fragment_min
+        self.fragment_selection_strategy = fragment_selection_strategy
         
 
     # ----------------------------
@@ -115,10 +125,143 @@ class ImputationService:
                 clean.append((s, e))
         return clean
 
+    def _calculate_fragment_density(self, fragment_data: pd.Series) -> float:
+        """
+        Calcula la densidad de datos en un fragmento.
+        Mide qué tan concentrados están los datos no nulos.
+        """
+        if len(fragment_data) == 0:
+            return 0.0
+        
+        # Contar observaciones no nulas
+        non_null_count = fragment_data.notna().sum()
+        if non_null_count == 0:
+            return 0.0
+        
+        # Calcular densidad como proporción de datos no nulos
+        density = non_null_count / len(fragment_data)
+        
+        # Penalizar fragmentos con gaps muy dispersos
+        # Si hay muchos gaps pequeños dispersos, la densidad efectiva es menor
+        is_na = fragment_data.isna()
+        if is_na.any():
+            # Encontrar gaps
+            gap_starts = is_na & ~is_na.shift(1, fill_value=False)
+            gap_count = gap_starts.sum()
+            
+            # Penalizar por número de gaps (fragmentación)
+            fragmentation_penalty = min(0.2, gap_count * 0.01)  # Máximo 20% de penalización
+            density = density * (1 - fragmentation_penalty)
+        
+        return max(0.0, min(1.0, density))  # Asegurar rango [0,1]
+
+    def _evaluate_sarima_fit(self, fragment_data: pd.Series) -> float:
+        """
+        Evalúa la calidad del ajuste SARIMA en un fragmento.
+        Usa validación cruzada temporal simple con parámetros adaptativos.
+        """
+        if len(fragment_data) < 20:  # Mínimo para validación
+            return 0.0
+        
+        try:
+            # Interpolar gaps pequeños dentro del fragmento
+            frag_interp = self.impute_small_gaps(fragment_data.to_frame(name='temp'), 'temp')['temp']
+            y = frag_interp.dropna().astype(float).values
+            
+            if len(y) < 15:  # Mínimo absoluto
+                return 0.0
+            
+            # Dividir en train/test temporal (80/20)
+            split_point = int(len(y) * 0.8)
+            train = y[:split_point]
+            test = y[split_point:]
+            
+            if len(test) < 3:  # Test muy pequeño
+                return 0.0
+            
+            # Determinar límites adaptativos basados en la cantidad de datos
+            n_train = len(train)
+            
+            # Reglas adaptativas para evitar modelos demasiado complejos:
+            # - Para < 50 datos: máximo (1,1,1)
+            # - Para 50-100 datos: máximo (2,1,2) 
+            # - Para 100-200 datos: máximo (3,2,3)
+            # - Para > 200 datos: máximo (4,2,4)
+            if n_train < 50:
+                max_p, max_d, max_q = 1, 1, 1
+            elif n_train < 100:
+                max_p, max_d, max_q = 2, 1, 2
+            elif n_train < 200:
+                max_p, max_d, max_q = 3, 2, 3
+            else:
+                max_p, max_d, max_q = 4, 2, 4
+            
+            # Verificar estacionariedad básica antes de ajustar
+            # Si la serie es muy volátil, usar diferenciación más conservadora
+            train_std = np.std(train)
+            train_mean = np.mean(train)
+            cv = train_std / (train_mean + 1e-8)  # Coeficiente de variación
+            
+            if cv > 1.0:  # Serie muy volátil
+                max_d = min(max_d, 1)  # Limitar diferenciación
+            
+            # Ajustar ARIMA con parámetros adaptativos
+            model = auto_arima(
+                train, 
+                seasonal=False, 
+                stepwise=True, 
+                suppress_warnings=True,
+                error_action='ignore',  # Ignorar errores de ajuste
+                max_p=max_p,
+                max_d=max_d, 
+                max_q=max_q,
+                start_p=0,
+                start_q=0,
+                start_d=0,
+                # Parámetros adicionales para estabilidad
+                max_order=min(10, n_train // 10),  # Orden total máximo
+                information_criterion='aic',  # Usar AIC para selección
+                n_fits=10,  # Número de modelos a probar
+                with_intercept=True  # Incluir intercepto
+            )
+            
+            # Verificar que el modelo se ajustó correctamente
+            if hasattr(model, 'arima_res_') and model.arima_res_ is not None:
+                predictions = model.predict(n_periods=len(test))
+                
+                # Verificar que las predicciones son válidas
+                if np.any(np.isnan(predictions)) or np.any(np.isinf(predictions)):
+                    return 0.1  # Score bajo si predicciones inválidas
+                
+                # Calcular MAPE
+                mape = np.mean(np.abs((test - predictions) / (test + 1e-8))) * 100
+                
+                # Convertir MAPE a score (menor MAPE = mejor score)
+                if mape < 10:
+                    fit_score = 1.0
+                elif mape < 20:
+                    fit_score = 0.8
+                elif mape < 30:
+                    fit_score = 0.6
+                else:
+                    fit_score = max(0.0, 0.4 - (mape - 30) * 0.01)
+                
+                return fit_score
+            else:
+                # Modelo no se ajustó correctamente
+                return 0.1
+                
+        except Exception:
+            # Log del error para debugging (opcional)
+            # print(f"Error en _evaluate_sarima_fit: {str(e)}")
+            return 0.1
 
     def _select_best_fragment(self, df: pd.DataFrame, col: str) -> tuple[pd.Series, tuple[int, int]]:
         """
-        Selecciona el fragmento más largo disponible.
+        Selecciona el mejor fragmento según la estrategia configurada.
+        - "length": Selecciona el fragmento más largo (comportamiento original)
+        - "hybrid": Selecciona basado en length + completeness + density + sarima_fit
+        
         Devuelve (serie_fragmento, (start_idx, end_idx_no_inclusivo)).
         """
         fragments = self._split_fragments_by_large_gaps(df, col)
@@ -127,11 +270,79 @@ class ImputationService:
             # Sin cortes -> toda la serie
             return df[col], (0, len(df))
 
-        # Seleccionar el fragmento más largo
-        best_fragment = max(fragments, key=lambda x: x[1] - x[0])
-        s, e = best_fragment
+        if self.fragment_selection_strategy == "length":
+            # Estrategia original: seleccionar el fragmento más largo
+            best_fragment = max(fragments, key=lambda x: x[1] - x[0])
+            s, e = best_fragment
+            
+            print(f"\n=== FRAGMENTO SELECCIONADO (Estrategia: {self.fragment_selection_strategy}) ===")
+            print(f"Índices: {s} a {e-1}")
+            print(f"Fechas: {df.index[s]} a {df.index[e-1]}")
+            print(f"Longitud: {e-s} observaciones")
+            print("=" * 50)
+            
+            return df[col].iloc[s:e], (s, e)
         
-        return df[col].iloc[s:e], (s, e)
+        elif self.fragment_selection_strategy == "hybrid":
+            # Estrategia híbrida: evaluar múltiples criterios
+            fragment_scores = []
+            
+            print(f"\n=== EVALUACIÓN DE FRAGMENTOS (Estrategia: {self.fragment_selection_strategy}) ===")
+            print(f"Total de fragmentos encontrados: {len(fragments)}")
+            print()
+            
+            for i, (s, e) in enumerate(fragments):
+                fragment_data = df[col].iloc[s:e]
+                
+                # 1. Length score (normalizado por min_obs_for_arima)
+                length_score = min(1.0, len(fragment_data) / self.min_obs_for_arima)
+                
+                # 2. Completeness score (% de datos no nulos)
+                completeness_score = fragment_data.notna().sum() / len(fragment_data)
+                
+                # 3. Density score (densidad con penalización por fragmentación)
+                density_score = self._calculate_fragment_density(fragment_data)
+                
+                # 4. SARIMA fit score (calidad del ajuste)
+                sarima_fit_score = self._evaluate_sarima_fit(fragment_data)
+                
+                # Puntuación combinada con pesos
+                # Pesos: 40% length, 25% completeness, 20% density, 15% sarima_fit
+                total_score = (
+                    0.3 * length_score +
+                    0.2 * completeness_score +
+                    0.2 * density_score +
+                    0.3 * sarima_fit_score
+                )
+                
+                fragment_scores.append((total_score, (s, e)))
+                
+                # Print informativo para testing
+                print(f"Fragmento {i+1}: {df.index[s]} a {df.index[e-1]}")
+                print(f"  Longitud: {len(fragment_data)} obs | Length score: {length_score:.3f}")
+                print(f"  Completitud: {completeness_score:.3f} | Density score: {density_score:.3f}")
+                print(f"  SARIMA fit score: {sarima_fit_score:.3f}")
+                print(f"  PUNTUACIÓN TOTAL: {total_score:.3f}")
+                print()
+            
+            # Seleccionar el fragmento con mayor puntuación
+            best_fragment = max(fragment_scores, key=lambda x: x[0])[1]
+            s, e = best_fragment
+            
+            print("=== FRAGMENTO SELECCIONADO ===")
+            print(f"Índices: {s} a {e-1}")
+            print(f"Fechas: {df.index[s]} a {df.index[e-1]}")
+            print(f"Longitud: {e-s} observaciones")
+            print(f"Puntuación: {max(fragment_scores, key=lambda x: x[0])[0]:.3f}")
+            print("=" * 50)
+            
+            return df[col].iloc[s:e], (s, e)
+        
+        else:
+            # Fallback a estrategia original si se especifica una estrategia inválida
+            best_fragment = max(fragments, key=lambda x: x[1] - x[0])
+            s, e = best_fragment
+            return df[col].iloc[s:e], (s, e)
 
 
     # ----------------------------
