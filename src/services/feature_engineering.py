@@ -178,7 +178,7 @@ class ExogenousRollingStats(BaseEstimator, TransformerMixin):
         windows: Iterable[int] = (3, 6, 12, 24, 48, 72),
         stats: Iterable[str] = ("mean", "std", "min", "max"),
     ):
-        if not exogenous_cols or not isinstance(exogenous_cols, (list, tuple)):
+        if not isinstance(exogenous_cols, (list, tuple)):
             raise ValueError(
                 "ExogenousRollingStats requiere 'exogenous_cols' (lista de nombres de columnas)."
             )
