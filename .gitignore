@@ -231,3 +231,8 @@ $RECYCLE.BIN/
 
 # Windows shortcuts
 *.lnk
+
+trash/
+test*.py
+run*.py
+era5_exports/

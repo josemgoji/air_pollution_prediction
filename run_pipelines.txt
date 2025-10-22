@@ -1,5 +1,0 @@
-python run_pipelines.py data --station YOUR_STATION --pollutant YOUR_POLLUTANT
-python run_pipelines.py data --station MED-FISC --pollutant SO2
-python run_pipelines.py data --station GIR-EPM --pollutant SO2
-python run_pipelines.py data --station ITA-CJUS --pollutant SO2
-python run_pipelines.py data --station CEN-TRAF --pollutant SO2

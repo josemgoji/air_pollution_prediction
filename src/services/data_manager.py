@@ -1,32 +1,56 @@
 import pandas as pd
 import numpy as np
 from src.constants.parsed_fields import (
-    PATH, DATE_COLUMN, SAVE_PATH,
-    CALIDAD_SO2_PATH, SO2_PATH, METEO_PATH, STAGE_DIR
+    PATH,
+    DATE_COLUMN,
+    SAVE_PATH,
+    SO2_PATH,
+    METEO_PATH,
+    STAGE_DIR,
 )
+
 
 class DataManager:
     """Lee un CSV desde PATH y estandariza a columnas `datetime` y `target`."""
 
-    def __init__(self, path: str = PATH, date_col: str = DATE_COLUMN, save_path: str = SAVE_PATH) -> None:
+    def __init__(
+        self, path: str = PATH, date_col: str = DATE_COLUMN, save_path: str = SAVE_PATH
+    ) -> None:
         self.path = path
         self.date_col = date_col
         self.save_path = save_path
 
-    def load(self, target_col: str, calidad_path: str = CALIDAD_SO2_PATH, pollutant_path: str = SO2_PATH, meteo_path: str = METEO_PATH, stage_dir: str = STAGE_DIR, pollutant_name: str = 'SO2') -> pd.DataFrame:
+    def load(
+        self,
+        target_col: str,
+        use_exogenous: bool = True,
+        pollutant_path: str = SO2_PATH,
+        meteo_path: str = METEO_PATH,
+        stage_dir: str = STAGE_DIR,
+        pollutant_name: str = "SO2",
+    ) -> pd.DataFrame:
         """
         Lee el CSV y requiere el nombre de la columna target como argumento.
-        También carga datos exógenos y los combina.
+        Opcionalmente carga datos exógenos y los combina.
+
+        Parameters:
+        - target_col: Nombre de la columna target
+        - use_exogenous: Si True, carga y combina datos exógenos. Si False, solo procesa el CSV original
+        - pollutant_path: Path to the pollutant data CSV
+        - meteo_path: Path to the meteorological data CSV
+        - stage_dir: Directory to save the processed pickles
+        - pollutant_name: Name of the pollutant (e.g., 'SO2')
         """
         df = pd.read_csv(self.path)
 
         if self.date_col not in df.columns:
-            raise KeyError(f"DATE_COLUMN '{self.date_col}' no existe en el CSV. Columnas: {list(df.columns)}")
+            raise KeyError(
+                f"DATE_COLUMN '{self.date_col}' no existe en el CSV. Columnas: {list(df.columns)}"
+            )
         if target_col not in df.columns:
-            raise KeyError(f"TARGET '{target_col}' no existe en el CSV. Columnas: {list(df.columns)}")
-
-        # Mantén solo fecha y target
-        df = df[[self.date_col, target_col]].copy()
+            raise KeyError(
+                f"TARGET '{target_col}' no existe en el CSV. Columnas: {list(df.columns)}"
+            )
 
         # Parseo de fecha y target numérico
         df[self.date_col] = pd.to_datetime(df[self.date_col], errors="coerce")
@@ -36,16 +60,31 @@ class DataManager:
         df = df.rename(columns={self.date_col: "datetime", target_col: "target"})
         df = df.sort_values("datetime").reset_index(drop=True)
 
-        # Cargar datos exógenos solo para la estación especificada por target_col
-        exogenous_df = self.load_exogenous_data(calidad_path, pollutant_path, meteo_path, target_col, pollutant_name)
+        if use_exogenous:
+            # Cargar datos exógenos para TODAS las estaciones (no solo target_col)
+            exogenous_df = self.load_exogenous_data(
+                pollutant_path, meteo_path, pollutant_name
+            )
 
-        # Combinar con datos exógenos
-        df.set_index('datetime', inplace=True)
-        merged_df = df.join(exogenous_df, how='left')
-        merged_df = merged_df.asfreq("H")
-        merged_df.reset_index(inplace=True)
+            # Combinar con datos exógenos
+            df.set_index("datetime", inplace=True)
 
-        return merged_df
+            # Alinear los índices de tiempo antes del join
+            common_start = max(df.index.min(), exogenous_df.index.min())
+            common_end = min(df.index.max(), exogenous_df.index.max())
+
+            # Filtrar ambos datasets al rango común
+            df_aligned = df.loc[common_start:common_end]
+            exogenous_aligned = exogenous_df.loc[common_start:common_end]
+
+            merged_df = df_aligned.join(exogenous_aligned, how="left")
+            merged_df = merged_df.asfreq("h")
+            merged_df.reset_index(inplace=True)
+
+            return merged_df
+        else:
+            # Solo retornar el DataFrame original sin datos exógenos
+            return df
 
     def save(self, df: pd.DataFrame = None, path: str = None) -> None:
         """
@@ -53,60 +92,85 @@ class DataManager:
         Si no se pasa un DataFrame, guarda el resultado de load() (requiere pasar el DataFrame).
         """
         if df is None:
-            raise ValueError("Debes pasar un DataFrame a guardar, ya que load() requiere target_col.")
+            raise ValueError(
+                "Debes pasar un DataFrame a guardar, ya que load() requiere target_col."
+            )
         save_path = path if path is not None else self.save_path
         df.to_csv(save_path, index=True)
-        
+
     def load_exogenous_data(
         self,
-        calidad_path: str,
         pollutant_path: str,
         meteo_path: str,
-        target_col: str,
-        pollutant_name: str = 'SO2'
+        pollutant_name: str = "SO2",
     ) -> pd.DataFrame:
         """
-        Lee los datasets de variables exógenas (meteorológicas, pollutant y calidad pollutant),
-        procesa y combina en un DataFrame para la estación especificada por target_col.
+        Lee los datasets de variables exógenas (meteorológicas y pollutant),
+        procesa y combina en un DataFrame para TODAS las estaciones.
         Retorna el DataFrame procesado.
 
         Parameters:
-        - calidad_path: Path to the quality data CSV
         - pollutant_path: Path to the pollutant data CSV
         - meteo_path: Path to the meteorological data CSV
-        - stage_dir: Directory to save the processed pickles
-        - target_col: Nombre de la columna target (e.g., 'CEN-TRAF')
-        - pollutant_code: Code for the pollutant (e.g., 'EPM' for SO2)
         - pollutant_name: Name of the pollutant (e.g., 'SO2')
         """
-        # Leer los datasets
-        calidad = pd.read_csv(calidad_path)
-        pollutant = pd.read_csv(pollutant_path)
-        meteorolicas = pd.read_csv(meteo_path)
+        # Leer los datasets con low_memory=False para evitar warnings de tipos mixtos
+        pollutant = pd.read_csv(pollutant_path, low_memory=False)
+        meteorolicas = pd.read_csv(meteo_path, low_memory=False)
 
-        # Procesar solo para la estación especificada por target_col
-        prefix = target_col
-        df = meteorolicas[['est'] + [col for col in meteorolicas.columns if prefix in col]].copy()
+        # Procesar para TODAS las estaciones (no solo una específica)
+        # Obtener todas las columnas que contienen datos de estaciones
+        station_columns = [col for col in meteorolicas.columns if col != "est"]
+        df = meteorolicas[["est"] + station_columns].copy()
 
         # Cambiar los nombres de las columnas usando la primera fila (nombres de variables)
-        df.columns = ['datetime'] + list(df.iloc[0][1:])
+        # Obtener los nombres de variables únicos
+        variable_names = list(df.iloc[0][1:])
+
+        # Crear nombres únicos para las columnas agregando sufijos si es necesario
+        unique_columns = []
+        column_counts = {}
+
+        for var_name in variable_names:
+            if var_name in column_counts:
+                column_counts[var_name] += 1
+                unique_name = f"{var_name}_{column_counts[var_name]}"
+            else:
+                column_counts[var_name] = 1
+                unique_name = var_name
+            unique_columns.append(unique_name)
+
+        df.columns = ["datetime"] + unique_columns
         df.drop([0, 1], inplace=True)
         df.reset_index(drop=True, inplace=True)
 
         # Convertir datetime y set index
-        df['datetime'] = pd.to_datetime(df['datetime'])
-        df.set_index('datetime', inplace=True)
+        df["datetime"] = pd.to_datetime(df["datetime"])
+        df.set_index("datetime", inplace=True)
 
-        # Convertir calidad y pollutant a datetime index
-        calidad['datetime'] = pd.to_datetime(calidad['datetime'])
-        calidad.set_index('datetime', inplace=True)
-        pollutant['datetime'] = pd.to_datetime(pollutant['datetime'])
-        pollutant.set_index('datetime', inplace=True)
+        # Convertir pollutant a datetime index
+        pollutant["datetime"] = pd.to_datetime(pollutant["datetime"])
+        pollutant.set_index("datetime", inplace=True)
 
-        # Agregar variables del aire
-        df[f'Calidad_{pollutant_name}'] = calidad[f'calidad_{prefix}']
-        df = df.apply(pd.to_numeric, errors='coerce')
-        df.drop(columns=['PLiquida_SSR'], inplace=True)
+        # Alinear los índices de tiempo - usar solo el rango común
+        common_start = max(df.index.min(), pollutant.index.min())
+        common_end = min(df.index.max(), pollutant.index.max())
+
+        # Filtrar ambos datasets al rango común
+        df = df.loc[common_start:common_end]
+        pollutant = pollutant.loc[common_start:common_end]
+
+        # Agregar variables de pollutant para TODAS las estaciones
+        for col in pollutant.columns:
+            if col != "datetime":
+                df[f"Pollutant_{pollutant_name}_{col}"] = pollutant[col]
+
+        df = df.apply(pd.to_numeric, errors="coerce")
+
+        # Eliminar columnas problemáticas si existen
+        if "PLiquida_SSR" in df.columns:
+            df.drop(columns=["PLiquida_SSR"], inplace=True)
+
         df.replace(0, np.nan, inplace=True)
 
         return df
