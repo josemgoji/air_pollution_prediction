@@ -1,5 +1,6 @@
 import numpy as np
 import pandas as pd
+import warnings
 from sklearn.ensemble import RandomForestRegressor
 from sklearn.feature_selection import RFECV
 from sklearn.linear_model import Lasso, LassoCV
@@ -313,15 +314,16 @@ class FeatureSelectionService:
         alphas: np.ndarray | None = None,
         cv_splits: int = 3,
         n_jobs: int = -1,
-        max_iter: int = 2000,
-        tol: float = 1e-4,
+        max_iter: int = 5000,
+        tol: float = 1e-3,
     ):
         """
         Selección de características con Lasso usando GridSearchCV + métrica custom.
         Devuelve: (selected_cols, best_alpha, coefs_series, grid_search)
         """
         if alphas is None:
-            alphas = np.logspace(-5, 0, 150)
+            # Rango más conservador de alphas para mejor convergencia
+            alphas = np.logspace(-4, 0, 100)
 
         # scorer según la métrica
         if metric.lower() == "wmape" or metric.lower() == "mape":
@@ -357,11 +359,20 @@ class FeatureSelectionService:
             verbose=0,
         )
 
-        gs.fit(X, y)
+        # Suprimir warnings de convergencia durante el grid search
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", category=UserWarning, module="sklearn")
+            gs.fit(X, y)
 
         best_alpha = float(gs.best_params_["lasso__alpha"])
         best_pipe = gs.best_estimator_
         lasso: Lasso = best_pipe.named_steps["lasso"]
+
+        # Verificar convergencia del mejor modelo
+        if not lasso.n_iter_ < max_iter:
+            print(
+                f"Warning: Lasso no convergió completamente (iteraciones: {lasso.n_iter_}/{max_iter})"
+            )
 
         # Coefs en el espacio escalado (sirven para selección 0 vs ≠ 0)
         coefs = pd.Series(lasso.coef_, index=X.columns)

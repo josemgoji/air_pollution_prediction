@@ -1,8 +1,9 @@
-import pandas as pd
+from typing import Iterable, Optional
+
 import numpy as np
+import pandas as pd
 from sklearn.base import BaseEstimator, TransformerMixin
 from sklearn.pipeline import Pipeline
-
 from statsmodels.tsa.seasonal import STL
 
 
@@ -30,7 +31,6 @@ class DateTimeFeatures(BaseEstimator, TransformerMixin):
             )
 
         dt = X[self.time_col]
-
         X["year"] = dt.dt.year
         X["month"] = dt.dt.month
         X["day"] = dt.dt.day
@@ -39,7 +39,6 @@ class DateTimeFeatures(BaseEstimator, TransformerMixin):
         try:
             X["weekofyear"] = dt.dt.isocalendar().week.astype(int)
         except Exception:
-            # Fallback for older pandas versions
             X["weekofyear"] = dt.dt.week.astype(int)
         X["is_weekend"] = (X["dow"] >= 5).astype(int)
         X["is_month_start"] = dt.dt.is_month_start.astype(int)
@@ -123,7 +122,6 @@ class STLFeatures(BaseEstimator, TransformerMixin):
         series = X[self.target_col].astype(float)
         series_filled = series.interpolate(limit_direction="both")
 
-        # Check if we have enough data points for STL
         if len(series_filled.dropna()) < 2 * self.period:
             print(
                 f"Warning: Not enough data points for STL decomposition (need at least {2 * self.period}), skipping"
@@ -131,27 +129,22 @@ class STLFeatures(BaseEstimator, TransformerMixin):
             return X
 
         try:
-            # Ensure the series is 1D and has a proper index
-            if hasattr(series_filled, "values"):
-                series_values = series_filled.values
-            else:
-                series_values = series_filled
-
-            # Make sure it's 1D
-            if series_values.ndim > 1:
+            series_values = (
+                series_filled.values
+                if hasattr(series_filled, "values")
+                else series_filled
+            )
+            if getattr(series_values, "ndim", 1) > 1:
                 series_values = series_values.flatten()
 
-            # Create a proper pandas Series with datetime index if available
             if "datetime" in X.columns:
                 datetime_index = pd.to_datetime(X["datetime"])
                 series_for_stl = pd.Series(series_values, index=datetime_index)
             else:
                 series_for_stl = pd.Series(series_values)
 
-            # Remove any remaining NaN values
             series_for_stl = series_for_stl.dropna()
 
-            # Check again after cleaning
             if len(series_for_stl) < 2 * self.period:
                 print(
                     f"Warning: Not enough data points for STL decomposition after cleaning (need at least {2 * self.period}), skipping"
@@ -160,7 +153,6 @@ class STLFeatures(BaseEstimator, TransformerMixin):
 
             res = STL(series_for_stl, period=self.period, robust=self.robust).fit()
 
-            # Align the results with the original DataFrame index
             X[f"{self.target_col}_stl_trend"] = res.trend.reindex(X.index, fill_value=0)
             X[f"{self.target_col}_stl_season"] = res.seasonal.reindex(
                 X.index, fill_value=0
@@ -174,76 +166,53 @@ class STLFeatures(BaseEstimator, TransformerMixin):
 
 
 class ExogenousRollingStats(BaseEstimator, TransformerMixin):
+    """
+    Crea estadísticas móviles para variables exógenas **pasadas explícitamente**.
+    NO detecta columnas automáticamente; usa la whitelist calculada desde el df base.
+    """
+
     def __init__(
         self,
-        target_col="y",
-        windows=(3, 6, 12, 24, 48, 72),
-        stats=("mean", "std", "min", "max"),
+        *,
+        exogenous_cols: list[str],  # requerido
+        windows: Iterable[int] = (3, 6, 12, 24, 48, 72),
+        stats: Iterable[str] = ("mean", "std", "min", "max"),
     ):
-        """
-        Creates rolling statistics for exogenous variables (all columns except target and datetime).
-
-        Parameters:
-        - target_col: Name of the target column to exclude
-        - windows: Rolling window sizes
-        - stats: Statistics to compute
-        """
-        self.target_col = target_col
-        self.windows = windows
-        self.stats = stats
+        if not exogenous_cols or not isinstance(exogenous_cols, (list, tuple)):
+            raise ValueError(
+                "ExogenousRollingStats requiere 'exogenous_cols' (lista de nombres de columnas)."
+            )
+        self.exogenous_cols = list(exogenous_cols)
+        self.windows = tuple(windows)
+        self.stats = tuple(stats)
+        self._fitted_exog: Optional[list[str]] = None
 
     def fit(self, X, y=None):
+        # Congela la intersección entre la whitelist y las columnas realmente presentes en X
+        self._fitted_exog = [c for c in self.exogenous_cols if c in X.columns]
         return self
 
     def transform(self, X):
         X = X.copy()
-
-        # Get all numeric columns except target and datetime
-        numeric_cols = X.select_dtypes(include=[np.number]).columns.tolist()
-        exogenous_cols = [
-            col
-            for col in numeric_cols
-            if col != self.target_col
-            and col
-            not in ["datetime", "year", "month", "day", "hour", "dow", "weekofyear"]
-        ]
-
-        # Only process if there are exogenous variables
-        if not exogenous_cols:
+        if not self._fitted_exog:
             return X
 
-        print(
-            f"Creating rolling stats for {len(exogenous_cols)} exogenous variables..."
-        )
-
-        # Create all rolling features at once to avoid DataFrame fragmentation
-        new_features = {}
-        for col in exogenous_cols:
+        new_feats = {}
+        for col in self._fitted_exog:
+            s = X[col]
             for w in self.windows:
-                roll = X[col].rolling(w)
+                roll = s.rolling(w)
                 if "mean" in self.stats:
-                    new_features[f"{col}_roll{w}_mean"] = roll.mean()
+                    new_feats[f"{col}_roll{w}_mean"] = roll.mean()
                 if "std" in self.stats:
-                    new_features[f"{col}_roll{w}_std"] = roll.std(ddof=0)
+                    new_feats[f"{col}_roll{w}_std"] = roll.std(ddof=0)
                 if "min" in self.stats:
-                    new_features[f"{col}_roll{w}_min"] = roll.min()
+                    new_feats[f"{col}_roll{w}_min"] = roll.min()
                 if "max" in self.stats:
-                    new_features[f"{col}_roll{w}_max"] = roll.max()
+                    new_feats[f"{col}_roll{w}_max"] = roll.max()
 
-        # Add all new features at once
-        if new_features:
-            # Ensure all values are 1D Series
-            for key, value in new_features.items():
-                if hasattr(value, "values") and value.values.ndim > 1:
-                    new_features[key] = (
-                        value.iloc[:, 0]
-                        if value.shape[1] > 0
-                        else pd.Series(index=value.index)
-                    )
-                elif not isinstance(value, pd.Series):
-                    new_features[key] = pd.Series(value, index=X.index)
-
-            new_df = pd.DataFrame(new_features, index=X.index)
+        if new_feats:
+            new_df = pd.DataFrame(new_feats, index=X.index)
             X = pd.concat([X, new_df], axis=1)
 
         return X
@@ -251,34 +220,30 @@ class ExogenousRollingStats(BaseEstimator, TransformerMixin):
 
 class FeatureEngineeringService:
     """
-    Service for feature engineering on time series data.
-    Builds features using datetime, lags, rolling stats, and STL decomposition.
+    Construye features con datetime, lags, rolling del target, rolling de exógenas (whitelist) y STL.
     """
 
     def build_features_from_df(
         self,
-        df,
-        time_col_name="datetime",
-        target_col_name="SO2",
-        stl_period=24,
-    ):
-        """
-        Builds features from the input DataFrame.
-
-        Parameters:
-        - df: pd.DataFrame with datetime index or time column
-        - time_col_name: name of the time column if not index
-        - target_col_name: name of the target column
-        - stl_period: period for STL decomposition
-
-        Returns:
-        - feat: pd.DataFrame with added features
-        """
+        df: pd.DataFrame,
+        *,
+        time_col_name: str = "datetime",
+        target_col_name: str = "SO2",
+        stl_period: int = 24,
+    ) -> pd.DataFrame:
+        # Congela el df base y añade columna de tiempo si el índice es datetime
         if isinstance(df.index, pd.DatetimeIndex):
-            df_ = df.copy()
-            df_[time_col_name] = df_.index
+            df_base = df.copy()
+            df_base[time_col_name] = df_base.index
         else:
-            df_ = df.copy()
+            df_base = df.copy()
+
+        # Whitelist de exógenas a partir del df base (antes de generar lags/rollings/STL)
+        exog_base = (
+            df_base.select_dtypes(include=[np.number])
+            .columns.difference([target_col_name])
+            .tolist()
+        )
 
         pipe = Pipeline(
             steps=[
@@ -299,22 +264,18 @@ class FeatureEngineeringService:
                     RollingStats(
                         target_col=target_col_name, windows=(3, 6, 12, 24, 48, 72)
                     ),
-                ),  # adjustable
+                ),
                 (
                     "exog_roll",
                     ExogenousRollingStats(
-                        target_col=target_col_name,
+                        exogenous_cols=exog_base,  # usa solo exógenas del df base
                         windows=(3, 6, 12, 24, 48, 72),
                     ),
-                ),  # rolling stats for exogenous variables
-                (
-                    "stl",
-                    STLFeatures(target_col=target_col_name, period=stl_period),
                 ),
+                ("stl", STLFeatures(target_col=target_col_name, period=stl_period)),
             ]
         )
 
-        feat = pipe.fit_transform(df_)
-
+        feat = pipe.fit_transform(df_base)
         feat = feat.dropna().reset_index(drop=True)
         return feat

@@ -73,6 +73,13 @@ class PreprocessingPipeline:
             save_path=str(imp_save_path),
         )
 
+        # Eliminar columnas de outliers antes de guardar
+        outlier_columns = [
+            col for col in df_imputed.columns if "outlier" in col.lower()
+        ]
+        if outlier_columns:
+            df_imputed = df_imputed.drop(columns=outlier_columns)
+
         # Crear carpeta para el contaminante y estación
         folder_path = STAGE_DIR / f"{pollutant}/clean/"
         os.makedirs(folder_path, exist_ok=True)

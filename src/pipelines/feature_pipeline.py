@@ -118,53 +118,59 @@ class FeaturePipeline:
         # Definir rutas basadas en si se usan variables exógenas
         exogenous_suffix = "_exogenous" if self.use_exogenous else ""
 
-        raw_features_dir = STAGE_DIR / f"{self.pollutant}/raw{exogenous_suffix}/"
         selected_features_dir = (
             STAGE_DIR / f"{self.pollutant}/selected{exogenous_suffix}/"
         )
 
-        selected_file_name = (
-            f"features_{self.station}_{method}_{metric}{exogenous_suffix}.csv"
+        # Verificar si ya existe el JSON de features seleccionadas
+        selected_cols_file = (
+            selected_features_dir
+            / f"selected_cols_{self.station}_{method}_{metric}{exogenous_suffix}.json"
         )
-        selected_file_path = selected_features_dir / selected_file_name
 
-        if selected_file_path.exists():
+        if selected_cols_file.exists():
             print(
-                f"Selected features file already exists, loading: {selected_file_path}"
+                f"Selected features JSON already exists, loading: {selected_cols_file}"
             )
-            df_final = pd.read_csv(selected_file_path)
+            # Cargar el JSON y crear el DataFrame final
+            with open(selected_cols_file, "r") as f:
+                selected_cols = json.load(f)
+
+            # Cargar datos enriquecidos
+            enrichment_dir = (
+                STAGE_DIR / f"{self.pollutant}/enrichment{exogenous_suffix}/"
+            )
+            enrichment_file = (
+                enrichment_dir / f"enriched_{self.station}{exogenous_suffix}.csv"
+            )
+            df_feat = pd.read_csv(enrichment_file)
+
+            # Crear DataFrame final con features seleccionadas
+            final_cols = ["datetime", "target"] + selected_cols
+            df_final = df_feat[final_cols].copy()
             return df_final
 
-        engineered_features_file_name = (
-            f"engineered_features_{self.station}{exogenous_suffix}.csv"
-        )
-        engineered_features_file_path = raw_features_dir / engineered_features_file_name
-
-        df = self.load_data()
-
-        if engineered_features_file_path.exists():
-            print(
-                f"Engineered features file already exists, loading: {engineered_features_file_path}"
-            )
-            df_feat = pd.read_csv(engineered_features_file_path)
-        else:
-            df_feat = self.create_features(df)
-            raw_features_dir.mkdir(parents=True, exist_ok=True)
-            df_feat.to_csv(engineered_features_file_path, index=False)
-            print(f"Saved engineered features: {engineered_features_file_path}")
-
-        # Save enriched features with all columns
+        # Si no existe, crear features y guardar
         enrichment_dir = STAGE_DIR / f"{self.pollutant}/enrichment{exogenous_suffix}/"
-        enrichment_dir.mkdir(parents=True, exist_ok=True)
         enrichment_file = (
             enrichment_dir / f"enriched_{self.station}{exogenous_suffix}.csv"
         )
-        df_feat.to_csv(enrichment_file, index=False)
-        print(f"Saved enriched features: {enrichment_file}")
+
+        df = self.load_data()
+
+        if enrichment_file.exists():
+            print(f"Enriched features file already exists, loading: {enrichment_file}")
+            df_feat = pd.read_csv(enrichment_file)
+        else:
+            df_feat = self.create_features(df)
+            enrichment_dir.mkdir(parents=True, exist_ok=True)
+            df_feat.to_csv(enrichment_file, index=False)
+            print(f"Saved enriched features: {enrichment_file}")
 
         selected_cols = self.select_features(df_feat, method, metric)
 
         # Save selected columns list
+        selected_features_dir.mkdir(parents=True, exist_ok=True)
         selected_cols_file = (
             selected_features_dir
             / f"selected_cols_{self.station}_{method}_{metric}{exogenous_suffix}.json"
@@ -187,7 +193,7 @@ class FeaturePipeline:
         metric: str = "mape",
     ):
         """
-        Guarda el DataFrame final en output_dir con nombre basado en station, method y metric.
+        Solo guarda el JSON con las columnas seleccionadas, no el CSV.
         """
         # Definir rutas basadas en si se usan variables exógenas
         exogenous_suffix = "_exogenous" if self.use_exogenous else ""
@@ -198,9 +204,11 @@ class FeaturePipeline:
             )
         output_path = Path(output_dir)
         output_path.mkdir(parents=True, exist_ok=True)
-        file_name = f"features_{self.station}_{method}_{metric}{exogenous_suffix}.csv"
-        df_final.to_csv(output_path / file_name, index=False)
-        print(f"Guardado en: {output_path / file_name}")
+
+        # Solo guardar el JSON, no el CSV
+        print(
+            f"JSON ya guardado en: {output_path / f'selected_cols_{self.station}_{method}_{metric}{exogenous_suffix}.json'}"
+        )
 
     def run_with_integrated_selection(
         self, method: str = "lasso_grid", metric: str = "wmape"
