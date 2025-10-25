@@ -279,3 +279,158 @@ class FeatureEngineeringService:
         feat = pipe.fit_transform(df_base)
         feat = feat.dropna().reset_index(drop=True)
         return feat
+
+    def build_features_for_last_row_only(
+        self,
+        hist: pd.DataFrame,
+        *,
+        time_col_name: str = "datetime",
+        target_col_name: str = "SO2",
+        stl_period: int = 24,
+        max_lag: int = 72,
+        rolling_windows: tuple = (3, 6, 12, 24, 48, 72),
+    ) -> pd.DataFrame:
+        """
+        MÉTODO OPTIMIZADO: Calcula features SOLO para la última fila del histórico.
+
+        Asume que hist tiene al menos max_lag + max(rolling_windows) filas para calcular
+        correctamente lags y rolling stats.
+
+        Retorna un DataFrame de UNA fila con todas las features calculadas.
+        """
+        if len(hist) < max_lag:
+            raise ValueError(
+                f"Se necesitan al menos {max_lag} filas en hist para calcular lags."
+            )
+
+        # Resetear índice para trabajar con posiciones
+        hist_reset = hist.reset_index(drop=True)
+        last_idx = len(hist_reset) - 1
+
+        # Serie del target
+        target_series = hist_reset[target_col_name].values
+
+        # 1. Features de datetime (solo última fila)
+        last_row = hist_reset.iloc[last_idx : last_idx + 1].copy()
+        dt = pd.to_datetime(last_row[time_col_name])
+
+        features = {
+            time_col_name: dt.iloc[0],
+            target_col_name: target_series[last_idx],
+            "year": dt.dt.year.iloc[0],
+            "month": dt.dt.month.iloc[0],
+            "day": dt.dt.day.iloc[0],
+            "hour": dt.dt.hour.iloc[0],
+            "dow": dt.dt.weekday.iloc[0],
+            "is_weekend": int(dt.dt.weekday.iloc[0] >= 5),
+            "is_month_start": int(dt.dt.is_month_start.iloc[0]),
+            "is_month_end": int(dt.dt.is_month_end.iloc[0]),
+        }
+
+        # Week of year
+        try:
+            features["weekofyear"] = dt.dt.isocalendar().week.iloc[0]
+        except Exception:
+            features["weekofyear"] = dt.dt.week.iloc[0]
+
+        # Holidays
+        try:
+            import holidays
+
+            hol = holidays.CountryHoliday("CO")
+            features["is_holiday"] = int(dt.dt.date.iloc[0] in hol)
+        except Exception:
+            features["is_holiday"] = 0
+
+        # 2. Lags (usar posiciones, no índices)
+        for lag in range(1, max_lag + 1):
+            idx = last_idx - lag
+            if idx >= 0:
+                features[f"{target_col_name}_lag{lag}"] = target_series[idx]
+            else:
+                features[f"{target_col_name}_lag{lag}"] = np.nan
+
+        # 3. Rolling stats del target
+        for window in rolling_windows:
+            # Para calcular rolling en la última fila, necesitamos las 'window' filas anteriores
+            # (excluyendo la última, por eso shift(1))
+            start_idx = max(0, last_idx - window)
+            window_data = target_series[start_idx:last_idx]  # excluye la última
+
+            if len(window_data) > 0:
+                features[f"{target_col_name}_roll{window}_mean"] = np.mean(window_data)
+                features[f"{target_col_name}_roll{window}_std"] = np.std(
+                    window_data, ddof=0
+                )
+                features[f"{target_col_name}_roll{window}_min"] = np.min(window_data)
+                features[f"{target_col_name}_roll{window}_max"] = np.max(window_data)
+            else:
+                features[f"{target_col_name}_roll{window}_mean"] = np.nan
+                features[f"{target_col_name}_roll{window}_std"] = np.nan
+                features[f"{target_col_name}_roll{window}_min"] = np.nan
+                features[f"{target_col_name}_roll{window}_max"] = np.nan
+
+        # 4. Rolling stats de exógenas
+        exog_cols = [
+            c
+            for c in hist_reset.columns
+            if c not in [time_col_name, target_col_name]
+            and hist_reset[c].dtype in [np.float64, np.float32, np.int64, np.int32]
+        ]
+
+        for col in exog_cols:
+            exog_series = hist_reset[col].values
+            for window in rolling_windows:
+                start_idx = max(0, last_idx - window + 1)
+                window_data = exog_series[start_idx : last_idx + 1]
+
+                if len(window_data) > 0:
+                    features[f"{col}_roll{window}_mean"] = np.mean(window_data)
+                    features[f"{col}_roll{window}_std"] = np.std(window_data, ddof=0)
+                    features[f"{col}_roll{window}_min"] = np.min(window_data)
+                    features[f"{col}_roll{window}_max"] = np.max(window_data)
+                else:
+                    features[f"{col}_roll{window}_mean"] = np.nan
+                    features[f"{col}_roll{window}_std"] = np.nan
+                    features[f"{col}_roll{window}_min"] = np.nan
+                    features[f"{col}_roll{window}_max"] = np.nan
+
+        # 5. STL features (calcular sobre todo el histórico pero solo retornar última fila)
+        if len(hist_reset) >= 2 * stl_period:
+            try:
+                series = hist_reset[target_col_name].astype(float)
+                series_filled = series.interpolate(limit_direction="both")
+
+                if "datetime" in hist_reset.columns:
+                    datetime_index = pd.to_datetime(hist_reset["datetime"])
+                    series_for_stl = pd.Series(
+                        series_filled.values, index=datetime_index
+                    )
+                else:
+                    series_for_stl = pd.Series(series_filled.values)
+
+                series_for_stl = series_for_stl.dropna()
+
+                if len(series_for_stl) >= 2 * stl_period:
+                    res = STL(series_for_stl, period=stl_period, robust=True).fit()
+
+                    # Obtener valores de la última posición
+                    features[f"{target_col_name}_stl_trend"] = res.trend.iloc[-1]
+                    features[f"{target_col_name}_stl_season"] = res.seasonal.iloc[-1]
+                    features[f"{target_col_name}_stl_resid"] = res.resid.iloc[-1]
+                else:
+                    features[f"{target_col_name}_stl_trend"] = 0
+                    features[f"{target_col_name}_stl_season"] = 0
+                    features[f"{target_col_name}_stl_resid"] = 0
+            except Exception as e:
+                print(f"Warning: STL decomposition failed: {e}")
+                features[f"{target_col_name}_stl_trend"] = 0
+                features[f"{target_col_name}_stl_season"] = 0
+                features[f"{target_col_name}_stl_resid"] = 0
+        else:
+            features[f"{target_col_name}_stl_trend"] = 0
+            features[f"{target_col_name}_stl_season"] = 0
+            features[f"{target_col_name}_stl_resid"] = 0
+
+        # Convertir a DataFrame de una fila
+        return pd.DataFrame([features])
